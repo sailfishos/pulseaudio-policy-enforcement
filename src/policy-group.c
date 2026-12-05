@@ -206,6 +206,7 @@ void pa_policy_groupset_unregister_sink(struct userdata *u, uint32_t sinkidx)
     struct pa_policy_groupset *gset;
     struct pa_policy_group    *group;
     int                        i;
+    bool                       lost = false;
 
     pa_assert(u);
     pa_assert_se((gset = u->groups));
@@ -220,10 +221,21 @@ void pa_policy_groupset_unregister_sink(struct userdata *u, uint32_t sinkidx)
 
                 group->sink    = NULL;
                 group->sinkidx = PA_IDXSET_INVALID;
+                lost = true;
 
                 /* TODO: we should move the streams to somewhere */
             }
         }
+    }
+
+    /* bigbob.fun: groups lost their sink (e.g. a Bluetooth A2DP device was
+     * replaced by another one of the same type). Forget the current sink
+     * route, so that the next routing decision, even if it names the same
+     * device type (bta2dp), is applied and moves the streams to the new
+     * sink instead of leaving them on the null sink. */
+    if (lost && u->module && u->module->proplist) {
+        pa_log_info("groups lost their sink, next sink route will be applied");
+        pa_proplist_unset(u->module->proplist, "policy.sink_route.target");
     }
 }
 
