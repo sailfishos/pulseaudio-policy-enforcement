@@ -490,6 +490,12 @@ static pa_hook_result_t sink_unlink(void *hook_data, void *call_data,
 }
 
 
+static void apply_pending_route_cb(pa_mainloop_api *a, pa_defer_event *e, void *userdata)
+{
+    a->defer_free(e);
+    pa_policy_dbusif_apply_pending_route((struct userdata *)userdata);
+}
+
 static void handle_new_sink(struct userdata *u, struct pa_sink *sink)
 {
     const char *name;
@@ -539,6 +545,9 @@ static void handle_new_sink(struct userdata *u, struct pa_sink *sink)
         pa_classify_sink(u, sink, PA_POLICY_DISABLE_NOTIFY, 0, &r);
         pa_policy_send_device_state(u, PA_POLICY_CONNECTED, r);
         pa_xfree(r);
+
+        /* bigbob.fun: apply a sink route that waited for this sink (next main loop iteration) */
+        u->core->mainloop->defer_new(u->core->mainloop, apply_pending_route_cb, u);
     }
 }
 

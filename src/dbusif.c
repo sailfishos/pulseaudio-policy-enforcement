@@ -8,6 +8,13 @@
 #endif
 #include <pulsecore/dbus-shared.h>
 #include <pulsecore/core-util.h>
+#include <pulsecore/card.h>
+#include <pulsecore/idxset.h>
+#include <pulsecore/hashmap.h>
+#include <pulsecore/core-rtclock.h>
+#include <pulse/rtclock.h>
+#include <pulse/sample.h>
+#include <pulse/timeval.h>
 #include <meego/shared-data.h>
 #include <sailfishos/defines.h>
 
@@ -292,8 +299,11 @@ static void pa_policy_free_dbusif(struct pa_policy_dbusif *dbusif,
     pa_xfree(dbusif);
 }
 
+static void hold_timers_free(struct userdata *u);
+
 void pa_policy_dbusif_done(struct userdata *u)
 {
+    hold_timers_free(u); /* bigbob.fun */
     if (u) {
         pa_policy_free_dbusif(u->dbusif, u);
     }
@@ -779,6 +789,155 @@ static void port_changes_done_cb(struct userdata *u)
                                           PA_SAILFISHOS_MEDIA_VOLUME_CHANGE_DONE);
 }
 
+/* bigbob.fun: a sink route set aside because no sink of its type existed yet;
+ * applied by pa_policy_dbusif_apply_pending_route() when such a sink appears. */
+static char *pending_target, *pending_mode, *pending_hwid;
+
+static void pending_route_set(const char *t, const char *m, const char *h)
+{
+    pa_xfree(pending_target); pa_xfree(pending_mode); pa_xfree(pending_hwid);
+    pending_target = pa_xstrdup(t); pending_mode = pa_xstrdup(m); pending_hwid = pa_xstrdup(h);
+}
+
+/* bigbob.fun: the routed media groups are held corked while a route waits
+ * (see pa_policy_group_hold_routed()), at most HOLD_MAX_USEC: if the sink
+ * never comes (device without A2DP, gone…) the music plays where it is. */
+#define HOLD_MAX_USEC (15 * PA_USEC_PER_SEC)
+static pa_time_event *hold_timer;
+
+static void hold_stop(struct userdata *u)
+{
+    if (hold_timer) {
+        u->core->mainloop->time_free(hold_timer);
+        hold_timer = NULL;
+    }
+    pa_policy_group_hold_routed(u, false);
+}
+
+static void hold_timeout_cb(pa_mainloop_api *a, pa_time_event *e, const struct timeval *t, void *userdata)
+{
+    struct userdata *u = userdata;
+
+    pa_log_info("no sink for route target %s after %d s, routed media groups released",
+                pending_target ? pending_target : "?", (int) (HOLD_MAX_USEC / PA_USEC_PER_SEC));
+    hold_stop(u);
+}
+
+static pa_time_event *release_timer;
+
+static void release_cb(pa_mainloop_api *a, pa_time_event *e, const struct timeval *t, void *userdata)
+{
+    struct userdata *u = userdata;
+
+    u->core->mainloop->time_free(release_timer);
+    release_timer = NULL;
+    if (!pending_target) /* nothing waits again in between */
+        pa_policy_group_hold_routed(u, false);
+}
+
+/* release once the streams are attached to their new sink */
+static void hold_release_later(struct userdata *u)
+{
+    if (hold_timer) {
+        u->core->mainloop->time_free(hold_timer);
+        hold_timer = NULL;
+    }
+    if (!release_timer)
+        release_timer = pa_core_rttime_new(u->core, pa_rtclock_now() + 300 * PA_USEC_PER_MSEC, release_cb, u);
+}
+
+static void hold_timers_free(struct userdata *u)
+{
+    if (hold_timer)
+        u->core->mainloop->time_free(hold_timer);
+    if (release_timer)
+        u->core->mainloop->time_free(release_timer);
+    hold_timer = release_timer = NULL;
+}
+
+/* bigbob.fun: the music sink of a Bluetooth device comes back only when its
+ * card leaves the hands-free profile; the headset itself may take >10 s to do
+ * it after a call. Switch it ourselves right away, as the route asks for it. */
+static void bt_cards_to_a2dp(struct userdata *u)
+{
+    pa_card *card;
+    pa_card_profile *prof;
+    const char *bus;
+    uint32_t idx;
+
+    PA_IDXSET_FOREACH(card, u->core->cards, idx) {
+        bus = pa_proplist_gets(card->proplist, PA_PROP_DEVICE_BUS);
+        if (!bus || !pa_streq(bus, "bluetooth"))
+            continue;
+        if (!(prof = pa_hashmap_get(card->profiles, "a2dp_sink")) || card->active_profile == prof)
+            continue;
+        if (prof->available == PA_AVAILABLE_NO)
+            continue;
+        pa_log_info("card %s: %s -> a2dp_sink for the waiting music route", card->name,
+                    card->active_profile ? card->active_profile->name : "?");
+        if (pa_card_set_profile(card, prof, false) < 0)
+            pa_log_warn("card %s: can't switch to a2dp_sink", card->name);
+    }
+}
+
+static void hold_start(struct userdata *u)
+{
+    if (!hold_timer)
+        hold_timer = pa_core_rttime_new(u->core, pa_rtclock_now() + HOLD_MAX_USEC, hold_timeout_cb, u);
+    pa_policy_group_hold_routed(u, true);
+}
+
+static void pending_route_clear(struct userdata *u)
+{
+    pa_xfree(pending_target); pa_xfree(pending_mode); pa_xfree(pending_hwid);
+    pending_target = pending_mode = pending_hwid = NULL;
+    hold_release_later(u);
+}
+
+void pa_policy_dbusif_apply_pending_route(struct userdata *u)
+{
+    pa_proplist *p;
+    const char *st, *sm, *sh;
+    int moving;
+
+    if (!pending_target || !pa_policy_group_has_sink_for_type(u, pending_target))
+        return;
+
+    pa_log_info("sink for route target %s appeared, applying the pending route", pending_target);
+
+    pa_sink_ext_pending_start(u);
+    pa_shared_data_inc_integer(u->shared, PA_SAILFISHOS_MEDIA_VOLUME_SYNC,
+                                          PA_SAILFISHOS_MEDIA_VOLUME_CHANGING);
+
+    moving = pa_policy_group_start_move_all(u);
+    pa_log_debug("Policy groups moving: %d", moving);
+
+    p = pa_proplist_new();
+    pa_proplist_sets(p, PROP_ROUTE_SINK_TARGET, pending_target);
+    pa_proplist_sets(p, PROP_ROUTE_SINK_MODE,   pending_mode);
+    pa_proplist_sets(p, PROP_ROUTE_SINK_HWID,   pending_hwid);
+    pa_module_update_proplist(u->module, PA_UPDATE_REPLACE, p);
+    pa_proplist_free(p);
+
+    if (pa_card_ext_set_profile(u, pending_target) < 0 || pa_sink_ext_set_ports(u, pending_target) < 0)
+        pa_log_error("can't set profiles/ports to sink %s", pending_target);
+    if (pa_policy_activity_device_changed(u, pending_target) < 0)
+        pa_log("Failed to update activity for %s", pending_target);
+
+    pa_policy_group_move_to(u, NULL, pa_policy_route_to_sink, pending_target, pending_mode, pending_hwid);
+
+    /* re-attach the source groups detached above to their current route */
+    st = pa_proplist_gets(u->module->proplist, PROP_ROUTE_SOURCE_TARGET);
+    sm = pa_proplist_gets(u->module->proplist, PROP_ROUTE_SOURCE_MODE);
+    sh = pa_proplist_gets(u->module->proplist, PROP_ROUTE_SOURCE_HWID);
+    if (st)
+        pa_policy_group_move_to(u, NULL, pa_policy_route_to_source, st, sm ? sm : "", sh ? sh : "");
+
+    pa_policy_group_assert_moving(u);
+    pending_route_clear(u);
+    pa_sink_ext_pending_run(u, port_changes_done_cb);
+}
+
 static int audio_route_parser(struct userdata *u, DBusMessageIter *actit)
 {
     static struct argdsc descs[] = {
@@ -862,6 +1021,26 @@ static int audio_route_parser(struct userdata *u, DBusMessageIter *actit)
         return true;
     }
 
+    /* bigbob.fun: do not detach the streams for a sink route whose device
+     * type has no sink yet (e.g. a car kit selected before its A2DP stream
+     * is open): they would be left moving without a target and PulseAudio
+     * crashed. The route is not stored, so the next decision is applied. */
+    for (i = 0; i < num_decisions; i++) {
+        if (decisions[i].class == pa_policy_route_to_sink &&
+            !pa_policy_group_has_sink_for_type(u, decisions[i].target)) {
+            pa_log_info("no sink for route target %s yet, route not applied", decisions[i].target);
+            pending_route_set(decisions[i].target, decisions[i].mode, decisions[i].hwid);
+            if (!strncmp(decisions[i].target, "bt", 2)) {
+                hold_start(u); /* a Bluetooth sink is on its way (profile switch) */
+                if (!strcmp(decisions[i].target, "bta2dp"))
+                    bt_cards_to_a2dp(u);
+            }
+            if (sink_route_changed)
+                pa_sink_ext_pending_run(u, port_changes_done_cb); /* end the volume sync started above */
+            return true;
+        }
+    }
+
     /* Detach groups. */
     num_moving = pa_policy_group_start_move_all(u);
     pa_log_debug("Policy groups moving: %d", num_moving);
@@ -942,6 +1121,8 @@ static int audio_route_parser(struct userdata *u, DBusMessageIter *actit)
         pa_policy_group_assert_moving(u);
         result = false;
     }
+
+    pending_route_clear(u); /* bigbob.fun: a route was applied, nothing waits any more */
 
     if (sink_route_changed)
         pa_sink_ext_pending_run(u, port_changes_done_cb);

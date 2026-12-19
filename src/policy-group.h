@@ -118,9 +118,11 @@ void pa_policy_group_remove_source_output(struct userdata *, uint32_t);
 int  pa_policy_group_move_to(struct userdata *, const char *,
                              enum pa_policy_route_class, const char *,
                              const char *, const char *);
+bool pa_policy_group_has_sink_for_type(struct userdata *u, const char *type);
 int  pa_policy_group_start_move_all(struct userdata *u);
 void pa_policy_group_assert_moving(struct userdata *u);
 int  pa_policy_group_cork(struct userdata *u, const char *, int);
+void pa_policy_group_hold_routed(struct userdata *u, bool hold);
 int  pa_policy_group_volume_limit(struct userdata *, const char *, uint32_t);
 
 pa_sink *pa_policy_group_find_sink(struct userdata *u, struct pa_policy_group *group);
