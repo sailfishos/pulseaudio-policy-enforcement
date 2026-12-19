@@ -997,6 +997,12 @@ void pa_policy_group_assert_moving(struct userdata *u)
     }
 }
 
+/* bigbob.fun: true when a sink of the given device type exists */
+bool pa_policy_group_has_sink_for_type(struct userdata *u, const char *type)
+{
+    return type && find_sink_by_type(u, type) != NULL;
+}
+
 int pa_policy_group_start_move_all(struct userdata *u)
 {
     struct pa_policy_group *group = NULL;

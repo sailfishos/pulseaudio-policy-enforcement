@@ -779,6 +779,66 @@ static void port_changes_done_cb(struct userdata *u)
                                           PA_SAILFISHOS_MEDIA_VOLUME_CHANGE_DONE);
 }
 
+/* bigbob.fun: a sink route set aside because no sink of its type existed yet;
+ * applied by pa_policy_dbusif_apply_pending_route() when such a sink appears. */
+static char *pending_target, *pending_mode, *pending_hwid;
+
+static void pending_route_set(const char *t, const char *m, const char *h)
+{
+    pa_xfree(pending_target); pa_xfree(pending_mode); pa_xfree(pending_hwid);
+    pending_target = pa_xstrdup(t); pending_mode = pa_xstrdup(m); pending_hwid = pa_xstrdup(h);
+}
+
+static void pending_route_clear(void)
+{
+    pa_xfree(pending_target); pa_xfree(pending_mode); pa_xfree(pending_hwid);
+    pending_target = pending_mode = pending_hwid = NULL;
+}
+
+void pa_policy_dbusif_apply_pending_route(struct userdata *u)
+{
+    pa_proplist *p;
+    const char *st, *sm, *sh;
+    int moving;
+
+    if (!pending_target || !pa_policy_group_has_sink_for_type(u, pending_target))
+        return;
+
+    pa_log_info("sink for route target %s appeared, applying the pending route", pending_target);
+
+    pa_sink_ext_pending_start(u);
+    pa_shared_data_inc_integer(u->shared, PA_SAILFISHOS_MEDIA_VOLUME_SYNC,
+                                          PA_SAILFISHOS_MEDIA_VOLUME_CHANGING);
+
+    moving = pa_policy_group_start_move_all(u);
+    pa_log_debug("Policy groups moving: %d", moving);
+
+    p = pa_proplist_new();
+    pa_proplist_sets(p, PROP_ROUTE_SINK_TARGET, pending_target);
+    pa_proplist_sets(p, PROP_ROUTE_SINK_MODE,   pending_mode);
+    pa_proplist_sets(p, PROP_ROUTE_SINK_HWID,   pending_hwid);
+    pa_module_update_proplist(u->module, PA_UPDATE_REPLACE, p);
+    pa_proplist_free(p);
+
+    if (pa_card_ext_set_profile(u, pending_target) < 0 || pa_sink_ext_set_ports(u, pending_target) < 0)
+        pa_log_error("can't set profiles/ports to sink %s", pending_target);
+    if (pa_policy_activity_device_changed(u, pending_target) < 0)
+        pa_log("Failed to update activity for %s", pending_target);
+
+    pa_policy_group_move_to(u, NULL, pa_policy_route_to_sink, pending_target, pending_mode, pending_hwid);
+
+    /* re-attach the source groups detached above to their current route */
+    st = pa_proplist_gets(u->module->proplist, PROP_ROUTE_SOURCE_TARGET);
+    sm = pa_proplist_gets(u->module->proplist, PROP_ROUTE_SOURCE_MODE);
+    sh = pa_proplist_gets(u->module->proplist, PROP_ROUTE_SOURCE_HWID);
+    if (st)
+        pa_policy_group_move_to(u, NULL, pa_policy_route_to_source, st, sm ? sm : "", sh ? sh : "");
+
+    pa_policy_group_assert_moving(u);
+    pending_route_clear();
+    pa_sink_ext_pending_run(u, port_changes_done_cb);
+}
+
 static int audio_route_parser(struct userdata *u, DBusMessageIter *actit)
 {
     static struct argdsc descs[] = {
@@ -862,6 +922,21 @@ static int audio_route_parser(struct userdata *u, DBusMessageIter *actit)
         return true;
     }
 
+    /* bigbob.fun: do not detach the streams for a sink route whose device
+     * type has no sink yet (e.g. a car kit selected before its A2DP stream
+     * is open): they would be left moving without a target and PulseAudio
+     * crashed. The route is not stored, so the next decision is applied. */
+    for (i = 0; i < num_decisions; i++) {
+        if (decisions[i].class == pa_policy_route_to_sink &&
+            !pa_policy_group_has_sink_for_type(u, decisions[i].target)) {
+            pa_log_info("no sink for route target %s yet, route not applied", decisions[i].target);
+            pending_route_set(decisions[i].target, decisions[i].mode, decisions[i].hwid);
+            if (sink_route_changed)
+                pa_sink_ext_pending_run(u, port_changes_done_cb); /* end the volume sync started above */
+            return true;
+        }
+    }
+
     /* Detach groups. */
     num_moving = pa_policy_group_start_move_all(u);
     pa_log_debug("Policy groups moving: %d", num_moving);
@@ -942,6 +1017,8 @@ static int audio_route_parser(struct userdata *u, DBusMessageIter *actit)
         pa_policy_group_assert_moving(u);
         result = false;
     }
+
+    pending_route_clear(); /* bigbob.fun: a route was applied, nothing waits any more */
 
     if (sink_route_changed)
         pa_sink_ext_pending_run(u, port_changes_done_cb);
