@@ -51,6 +51,7 @@ static int volset_group(struct userdata *, struct pa_policy_group *,
 static int mute_group_by_route(struct userdata *u, struct pa_policy_group *, int);
 static int mute_group_locally(struct userdata *, struct pa_policy_group *,int);
 static int cork_group(struct userdata *u, struct pa_policy_group *, int);
+static int effective_cork(struct pa_policy_group *);
 
 static struct pa_policy_group *group_scan(struct pa_policy_groupset *,
                                           struct cursor *);
@@ -633,8 +634,8 @@ void pa_policy_group_insert_sink_input(struct userdata      *u,
 
 
             if (group->flags & PA_POLICY_GROUP_FLAG_CORK_STREAM) {
-                if (pa_sink_input_ext_cork(u, si, group->corked))
-                    pa_log_debug("stream '%s'/'%s' %scorked", group->name, sinp_name, group->corked ? "" : "un");
+                if (pa_sink_input_ext_cork(u, si, effective_cork(group)))
+                    pa_log_debug("stream '%s'/'%s' %scorked", group->name, sinp_name, effective_cork(group) ? "" : "un");
             }
 
             if (local_mute) {
@@ -1538,30 +1539,70 @@ static int mute_group_locally(struct userdata        *u,
 }
 
 
-static int cork_group(struct userdata *u, struct pa_policy_group *group, int corked)
+/* bigbob.fun: while a sink route waits for its sink (e.g. after a call the
+ * headset is still on its hands-free profile and its A2DP sink is not back
+ * yet), the routed media groups (player, othermedia, game…) are held corked,
+ * so the music does not restart on the hands-free sink at call volume. The
+ * corked state asked by the policy is kept in group->corked and applied as
+ * soon as the hold ends. */
+static bool hold_routed;
+
+static int effective_cork(struct pa_policy_group *group)
+{
+    return group->corked ||
+           (hold_routed && (group->flags & PA_POLICY_GROUP_FLAG_ROUTE_AUDIO));
+}
+
+static void apply_cork(struct userdata *u, struct pa_policy_group *group)
 {
     struct pa_sink_input_list *sl;
     struct pa_sink_input *sinp;
-    bool changed;
+    int corked = effective_cork(group);
 
+    for (sl = group->sinpls;    sl;   sl = sl->next) {
+        sinp = sl->sink_input;
 
+        /* a stream being moved has no sink: it gets its cork state when
+         * it is attached again (see the move code above) */
+        if (!sinp->sink)
+            continue;
+
+        if (pa_sink_input_ext_cork(u, sinp, corked))
+            pa_log_debug("sink input '%s' %s",
+                         pa_sink_input_ext_get_name(sinp),
+                         corked ? "corked" : "uncorked");
+    }
+}
+
+void pa_policy_group_hold_routed(struct userdata *u, bool hold)
+{
+    struct pa_policy_group *group;
+    void *cursor = NULL;
+
+    pa_assert(u);
+
+    if (hold_routed == hold)
+        return;
+
+    hold_routed = hold;
+    pa_log_info("routed media groups %s", hold ? "held corked until their sink appears" : "released");
+
+    while ((group = group_scan(u->groups, &cursor)) != NULL) {
+        if ((group->flags & PA_POLICY_GROUP_FLAG_ROUTE_AUDIO) &&
+            (group->flags & PA_POLICY_GROUP_FLAG_CORK_STREAM))
+            apply_cork(u, group);
+    }
+}
+
+static int cork_group(struct userdata *u, struct pa_policy_group *group, int corked)
+{
     if (corked == group->corked) {
         pa_log_debug("group '%s' is already %s", group->name,
                      corked ? "corked" : "uncorked");
     }
     else {
         group->corked = corked;
-
-        for (sl = group->sinpls;    sl;   sl = sl->next) {
-            sinp = sl->sink_input;
-
-            changed = pa_sink_input_ext_cork(u, sinp, corked);
-
-            if (changed)
-                pa_log_debug("sink input '%s' %s",
-                             pa_sink_input_ext_get_name(sinp),
-                             corked ? "corked" : "uncorked");
-        }
+        apply_cork(u, group);
     }
 
     return 0;
